@@ -96,7 +96,9 @@ type HookOptions struct {
 //   - 6  (APP_BIND_V6):         IPv6-only address in BindAddr[0:16] (:: = v6only wildcard)
 //   - 7  (APP_BIND_V6_UNKNOWN): IPv6 :: whose IPV6_V6ONLY could not be read (rejected fail-closed)
 //   - 46 (APP_BIND_V6_DUAL):    IPv6 dual-stack wildcard :: (IPV6_V6ONLY=0)
-//   - 0:                        unspecified/missing (rejected fail-closed for non-steered events)
+//   - 0:                        unspecified/missing (BindAddrNetIP returns ok=false;
+//     incoming.go falls back to StartIngressProxy for
+//     rolling-upgrade compatibility with older peer hooks)
 type IngressEvent struct {
 	PID         uint32
 	Family      uint16
