@@ -264,6 +264,7 @@ func TestTheProxysRealLoopSettlesOnTheKernelsCount(t *testing.T) {
 	}
 	a := agentsvc.New(zap.NewNop(), h, p, nil, nil, cfg)
 	c, err := a.ProxyConns(ctx)
+	t.Logf("once ready: ProxyConns = %+v, err = %v", c, err)
 	if err != nil || c.Established != 1 || c.Accepted != 1 {
 		t.Fatalf("once ready: ProxyConns = %+v, %v; want the canary, counted and accepted", c, err)
 	}
@@ -413,8 +414,9 @@ type syscallConner interface {
 	SyscallConn() (syscall.RawConn, error)
 }
 
-// A NAT between the application and the proxy (here a DNAT of the proxy's
-// address, 127.0.0.1 to 127.0.0.2, for its port) fails safe: the proxy's side of the connection shows
+// A NAT between the application and the proxy (here a DNAT of the address the
+// application connects to, 127.0.0.2, to the proxy's concrete listener
+// 127.0.0.1, for its port) fails safe: the proxy's side of the connection shows
 // other addresses than the application's, so the kernel ties it to nothing.
 // The proxy refuses it (a capture loss), the application's connection stays
 // unsettled while it lives, and is lost when it closes: never settled as if
@@ -442,11 +444,11 @@ func TestANATedConnectionIsNotVerified(t *testing.T) {
 	}
 	port := p.Listener.Addr().(*net.TCPAddr).Port
 	info := structs.AgentInfo{DNSPort: -1, IsDocker: 1}
-	info.Proxy = structs.ProxyInfo{IP4: 0x7f000001, IP6: [4]uint32{0, 0, 0, 1}, Port: uint32(port)}
+	info.Proxy = structs.ProxyInfo{IP4: 0x7f000002, IP6: [4]uint32{0, 0, 0, 1}, Port: uint32(port)}
 	if err := h.SendAgentInfo(info); err != nil {
 		t.Fatal(err)
 	}
-	rule := []string{"OUTPUT", "-p", "tcp", "-d", "127.0.0.1", "--dport", fmt.Sprint(port), "-j", "DNAT", "--to-destination", fmt.Sprintf("127.0.0.2:%d", port)}
+	rule := []string{"OUTPUT", "-p", "tcp", "-d", "127.0.0.2", "--dport", fmt.Sprint(port), "-j", "DNAT", "--to-destination", fmt.Sprintf("127.0.0.1:%d", port)}
 	if out, err := exec.Command(iptables, append([]string{"-t", "nat", "-A"}, rule...)...).CombinedOutput(); err != nil {
 		t.Skipf("cannot add a DNAT rule: %v: %s", err, out)
 	}
@@ -454,7 +456,7 @@ func TestANATedConnectionIsNotVerified(t *testing.T) {
 	a := agentsvc.New(zap.NewNop(), h, p, nil, nil, cfg)
 
 	app := appSocket(t, h)
-	if err := unix.Connect(app, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+	if err := unix.Connect(app, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 2}}); err != nil {
 		t.Fatal(err)
 	}
 	// The proxy accepts its side (numbered, the canary's after it) and,
@@ -523,18 +525,18 @@ func TestANATedConnectionDropsASettlingRunToNotCountedWithTheSwitchOff(t *testin
 	}
 	port := p.Listener.Addr().(*net.TCPAddr).Port
 	info := structs.AgentInfo{DNSPort: -1, IsDocker: 1}
-	info.Proxy = structs.ProxyInfo{IP4: 0x7f000001, IP6: [4]uint32{0, 0, 0, 1}, Port: uint32(port)}
+	info.Proxy = structs.ProxyInfo{IP4: 0x7f000002, IP6: [4]uint32{0, 0, 0, 1}, Port: uint32(port)}
 	if err := h.SendAgentInfo(info); err != nil {
 		t.Fatal(err)
 	}
-	rule := []string{"OUTPUT", "-p", "tcp", "-d", "127.0.0.1", "--dport", fmt.Sprint(port), "-j", "DNAT", "--to-destination", fmt.Sprintf("127.0.0.2:%d", port)}
+	rule := []string{"OUTPUT", "-p", "tcp", "-d", "127.0.0.2", "--dport", fmt.Sprint(port), "-j", "DNAT", "--to-destination", fmt.Sprintf("127.0.0.1:%d", port)}
 	if out, err := exec.Command(iptables, append([]string{"-t", "nat", "-A"}, rule...)...).CombinedOutput(); err != nil {
 		t.Skipf("cannot add a DNAT rule: %v: %s", err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command(iptables, append([]string{"-t", "nat", "-D"}, rule...)...).Run() })
 
 	app := appSocket(t, h)
-	if err := unix.Connect(app, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+	if err := unix.Connect(app, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 2}}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = unix.Close(app) })
