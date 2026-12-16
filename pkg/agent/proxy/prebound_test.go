@@ -27,9 +27,9 @@ import (
 
 func holdTCPPort(t *testing.T) (uint32, net.Listener) {
 	t.Helper()
-	ln, err := net.Listen("tcp", ":0")
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen tcp :0: %v", err)
+		t.Fatalf("listen tcp4 127.0.0.1:0: %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	return uint32(ln.Addr().(*net.TCPAddr).Port), ln
@@ -37,9 +37,9 @@ func holdTCPPort(t *testing.T) (uint32, net.Listener) {
 
 func holdUDPPort(t *testing.T) (uint32, net.PacketConn) {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", ":0")
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen udp :0: %v", err)
+		t.Fatalf("listen udp4 127.0.0.1:0: %v", err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
 	return uint32(pc.LocalAddr().(*net.UDPAddr).Port), pc
@@ -47,7 +47,7 @@ func holdUDPPort(t *testing.T) (uint32, net.PacketConn) {
 
 func assertTCPPortHeld(t *testing.T, port uint32) {
 	t.Helper()
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err == nil {
 		_ = ln.Close()
 		t.Fatalf("TCP port %d was NOT held open (check-then-bind window!)", port)
@@ -59,7 +59,7 @@ func assertTCPPortHeld(t *testing.T, port uint32) {
 
 func assertUDPPortHeld(t *testing.T, port uint32) {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+	pc, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err == nil {
 		_ = pc.Close()
 		t.Fatalf("UDP port %d was NOT held open (check-then-bind window!)", port)
@@ -95,7 +95,7 @@ func TestPreBindPortsKeepsFreePortsAndHoldsSockets(t *testing.T) {
 	proxyPort, dnsPort := pb.ProxyPort, pb.DNSPort
 	pb.CloseUnused()
 
-	if ln, err := net.Listen("tcp", fmt.Sprintf(":%d", proxyPort)); err == nil {
+	if ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", proxyPort)); err == nil {
 		_ = ln.Close()
 	} else if neterr.IsAddrInUse(err) {
 		// Another process could theoretically claim it right after CloseUnused,

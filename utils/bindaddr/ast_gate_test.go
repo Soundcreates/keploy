@@ -67,6 +67,16 @@ func checkBindPolicyAST(repoRoot string) ([]string, error) {
 			case ".git", "vendor", "utils/bindaddr", "utils/plaintcp", "internal/testnet", "tests", ".github":
 				return filepath.SkipDir
 			}
+			// Skip nested git repos or separate Go modules checked out inside
+			// the workspace by CI jobs (e.g. samples-go, samples-java).
+			if rel != "." {
+				if _, err := os.Stat(filepath.Join(path, ".git")); err == nil {
+					return filepath.SkipDir
+				}
+				if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+					return filepath.SkipDir
+				}
+			}
 			return nil
 		}
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {

@@ -3,6 +3,7 @@ package portholder
 import (
 	"context"
 	"net"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -36,16 +37,20 @@ func TestHeldDetectsLoopbackAndWildcardTCPAndUDP(t *testing.T) {
 	}
 
 	// ExcludeFDs on Unix should exclude this specific listener's fd even with ExcludeOwnPID=false.
-	if sc, ok := ln.(syscall.Conn); ok {
-		if rc, err := sc.SyscallConn(); err == nil {
-			var fdVal uintptr
-			if err := rc.Control(func(fd uintptr) { fdVal = fd }); err == nil && fdVal != 0 {
-				heldExcl, err := Held(ProtoTCP, tcpPort, Options{ExcludeFDs: []uintptr{fdVal}})
-				if err != nil {
-					t.Fatalf("Held(TCP, ExcludeFDs): %v", err)
-				}
-				if heldExcl {
-					t.Fatalf("Held(TCP, %d, ExcludeFDs=[%d]) = true, want false", tcpPort, fdVal)
+	// Windows GetExtendedTcpTable exposes only OwningPid (not socket HANDLEs), so per-FD exclusion
+	// within the same process is Unix-only; Windows relies on ExcludeOwnPID (HeldByOther above).
+	if runtime.GOOS != "windows" {
+		if sc, ok := ln.(syscall.Conn); ok {
+			if rc, err := sc.SyscallConn(); err == nil {
+				var fdVal uintptr
+				if err := rc.Control(func(fd uintptr) { fdVal = fd }); err == nil && fdVal != 0 {
+					heldExcl, err := Held(ProtoTCP, tcpPort, Options{ExcludeFDs: []uintptr{fdVal}})
+					if err != nil {
+						t.Fatalf("Held(TCP, ExcludeFDs): %v", err)
+					}
+					if heldExcl {
+						t.Fatalf("Held(TCP, %d, ExcludeFDs=[%d]) = true, want false", tcpPort, fdVal)
+					}
 				}
 			}
 		}
