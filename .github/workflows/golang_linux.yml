@@ -865,7 +865,7 @@ jobs:
           }
           EOF
           (cd "$tmp" && go build -o app app.go)
-          sudo env "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$tmp/app" --path "$tmp/keploy" > "$tmp/keploy.log" 2>&1 &
+          sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$tmp/app" --path "$tmp/keploy" > "$tmp/keploy.log" 2>&1 &
           KPID=$!
           ready=0
           for i in $(seq 1 60); do

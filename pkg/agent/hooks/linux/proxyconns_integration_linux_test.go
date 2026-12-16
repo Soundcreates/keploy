@@ -33,6 +33,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
+	"go.keploy.io/server/v3/utils/bindaddr"
 )
 
 // loadProxyConnObject loads keploy's object into h and attaches k_sockops at
@@ -136,14 +137,16 @@ func TestProxyConnsMatchWhatTheProxyAccepts(t *testing.T) {
 		dial(fmt.Sprintf("127.0.0.1:%d", port))
 		waitEstablished(uint64(i), "connections nothing accepted yet")
 	}
-	dial(fmt.Sprintf("[::1]:%d", port))
-	waitEstablished(4, "a connection to [::1]")
-	dial(fmt.Sprintf("127.0.0.2:%d", port))
-	waitEstablished(5, "a connection to 127.0.0.2, which the proxy's listener takes too")
+	// A concrete 127.0.0.1 listener must NOT accept connections to 127.0.0.2
+	// (confirming the proxy no longer binds wildcard 0.0.0.0).
+	if c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.2:%d", port), 200*time.Millisecond); err == nil {
+		_ = c.Close()
+		t.Fatalf("127.0.0.1-only proxy listener unexpectedly accepted 127.0.0.2:%d", port)
+	}
 
-	// The proxy's side, accepting all five as its accept loop does.
+	// The proxy's side, accepting all three IPv4 loopback connections.
 	var accepts acceptcount.Counter
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 3; i++ {
 		c, err := ln.Accept()
 		if err != nil {
 			t.Fatal(err)
@@ -155,9 +158,34 @@ func TestProxyConnsMatchWhatTheProxyAccepts(t *testing.T) {
 		accepts.Add(pairing.Seq)
 		_ = c.Close()
 	}
+	wantTotal := uint64(3)
+	// Also verify a concrete [::1] marked listener counts IPv6 loopback
+	// connections when IPv6 is available.
+	if ln6, markErr6, err6 := proxy.ListenMarked(ctx, "[::1]:0", h.MarkProxyListener); err6 == nil {
+		t.Cleanup(func() { _ = ln6.Close() })
+		if markErr6 != nil {
+			t.Fatalf("the hooks did not mark the IPv6 proxy listener: %v", markErr6)
+		}
+		port6 := ln6.Addr().(*net.TCPAddr).Port
+		dial(fmt.Sprintf("[::1]:%d", port6))
+		wantTotal++
+		waitEstablished(wantTotal, "a connection to concrete [::1]")
+		c6, err := ln6.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pairing, err := h.ProxyConnPair(mustRaw(t, c6.(*net.TCPConn)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepts.Add(pairing.Seq)
+		_ = c6.Close()
+	} else if !bindaddr.IsIPv6Unavailable(err6) {
+		t.Fatalf("ListenMarked([::1]:0): %v", err6)
+	}
 	acc, _ := accepts.Accepted()
-	if got := established(); got != 5 || acc != 5 {
-		t.Fatalf("after accepting all five: established %d, accepted %d; want 5 and 5", got, acc)
+	if got := established(); got != wantTotal || acc != wantTotal {
+		t.Fatalf("after accepting all %d: established %d, accepted %d; want %d and %d", wantTotal, got, acc, wantTotal, wantTotal)
 	}
 
 	// Another listener, not marked: the connection it accepts, which proves
@@ -174,8 +202,8 @@ func TestProxyConnsMatchWhatTheProxyAccepts(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = oc.Close()
-	if got := established(); got != 5 {
-		t.Fatalf("a connection to an unmarked listener was counted: established %d, want 5", got)
+	if got := established(); got != wantTotal {
+		t.Fatalf("a connection to an unmarked listener was counted: established %d, want %d", got, wantTotal)
 	}
 
 	// An MPTCP listener is refused: the kernel never copies its mark into its
@@ -241,11 +269,7 @@ func TestTheProxysRealLoopSettlesOnTheKernelsCount(t *testing.T) {
 	}
 	port := p.Listener.Addr().(*net.TCPAddr).Port
 	for i := 0; i < 5; i++ {
-		host := "127.0.0.1"
-		if i%2 == 1 {
-			host = "::1"
-		}
-		conn, err := net.Dial("tcp", net.JoinHostPort(host, fmt.Sprint(port)))
+		conn, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,6 +399,13 @@ func TestTheApplicationsConnectionIsWaitedForBeforeTheProxySeesIt(t *testing.T) 
 
 func mustTCPListenerConn(t *testing.T, ln net.Listener) syscallConner {
 	t.Helper()
+	if ml, ok := ln.(*bindaddr.MultiListener); ok {
+		lns := ml.Listeners()
+		if len(lns) == 0 {
+			t.Fatal("empty MultiListener")
+		}
+		return lns[0].(*net.TCPListener)
+	}
 	return ln.(*net.TCPListener)
 }
 

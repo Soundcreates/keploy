@@ -952,6 +952,10 @@ func envBoolTrue(name string) bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
+// interfaceAddrs enumerates host network interface addresses; tests override it
+// to prove StartAgentServer binds and serves non-loopback container addresses.
+var interfaceAddrs = net.InterfaceAddrs
+
 // agentBindAddrs picks the exact concrete IP addresses the agent control-plane
 // HTTP server binds (never wildcard 0.0.0.0 or ::):
 //   - Native (!isDocker): 127.0.0.1 only.
@@ -984,7 +988,7 @@ func agentBindAddrs(isDocker, hostNetwork bool, podIP string) []bindaddr.Specifi
 	if hostNetwork {
 		return out
 	}
-	if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+	if ifAddrs, err := interfaceAddrs(); err == nil {
 		for _, a := range ifAddrs {
 			ipNet, ok := a.(*net.IPNet)
 			if !ok || ipNet.IP == nil {

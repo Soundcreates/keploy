@@ -4,12 +4,17 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strconv"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/internal/testnet"
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
 
@@ -104,34 +109,24 @@ func TestStartIngressOnAddrsBindsExactAddrOnly(t *testing.T) {
 		}
 	})
 
-	t.Run("ListenForIngressEvents fails closed on missing or unknown bind address", func(t *testing.T) {
-		for _, tc := range []struct {
-			name     string
-			bindKind uint16
-		}{
-			{"unset_zero", 0},
-			{"v6_unknown_7", 7},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				core, logs := observer.New(zap.ErrorLevel)
-				events := make(chan models.IngressEvent, 1)
-				hooks := holdingHooks{fakePortHolder: &fakePortHolder{}, events: events}
-				pmErr := New(zap.New(core), hooks, &config.Config{})
-				events <- models.IngressEvent{PID: 123, Family: 2, OrigAppPort: 18080, NewAppPort: 28080, BindKind: tc.bindKind}
-				close(events)
+	t.Run("ListenForIngressEvents fails closed on unknown non-zero bind kind", func(t *testing.T) {
+		core, logs := observer.New(zap.ErrorLevel)
+		events := make(chan models.IngressEvent, 1)
+		hooks := holdingHooks{fakePortHolder: &fakePortHolder{}, events: events}
+		pmErr := New(zap.New(core), hooks, &config.Config{})
+		events <- models.IngressEvent{PID: 123, Family: 10, OrigAppPort: 18080, NewAppPort: 28080, BindKind: 7}
+		close(events)
 
-				pmErr.ListenForIngressEvents(ctx)
+		pmErr.ListenForIngressEvents(ctx)
 
-				if logs.FilterMessageSnippet("missing valid bind address").Len() != 1 {
-					t.Fatalf("expected 1 fail-closed error log, got %d: %v", logs.Len(), logs.All())
-				}
-				pmErr.mu.Lock()
-				activeCount := len(pmErr.active)
-				pmErr.mu.Unlock()
-				if activeCount != 0 {
-					t.Fatalf("active forwarders = %d, want 0 (fail closed)", activeCount)
-				}
-			})
+		if logs.FilterMessageSnippet("missing valid bind address").Len() != 1 {
+			t.Fatalf("expected 1 fail-closed error log, got %d: %v", logs.Len(), logs.All())
+		}
+		pmErr.mu.Lock()
+		activeCount := len(pmErr.active)
+		pmErr.mu.Unlock()
+		if activeCount != 0 {
+			t.Fatalf("active forwarders = %d, want 0 (fail closed)", activeCount)
 		}
 	})
 
@@ -149,4 +144,65 @@ func TestStartIngressOnAddrsBindsExactAddrOnly(t *testing.T) {
 			t.Fatalf("forwardTargetAddr(v6Only) = %q, want [::1]:9001", got)
 		}
 	})
+}
+
+type legacyPeerBindEvents struct {
+	agent.Hooks
+	ch chan models.IngressEvent
+}
+
+func (h legacyPeerBindEvents) WatchBindEvents(context.Context) (<-chan models.IngressEvent, error) {
+	return h.ch, nil
+}
+
+// TestRV5670PeerEventWithoutBindKindStartsAForwarder ensures that an older peer
+// sending only PID/Family/OrigAppPort/NewAppPort (BindKind == 0) still starts a
+// working ingress forwarder on the app's advertised port (rolling-upgrade safe).
+func TestRV5670PeerEventWithoutBindKindStartsAForwarder(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	ch := make(chan models.IngressEvent, 1)
+	pm := &IngressProxyManager{
+		logger:      zap.New(core),
+		active:      make(map[uint16]proxyStop),
+		hooks:       legacyPeerBindEvents{ch: ch},
+		tcChan:      make(chan *models.TestCase, 4),
+		samplingSem: make(chan struct{}, 1),
+	}
+	pm.ingressHook = newGoTCPIngressHook(pm)
+
+	app := oneShotUpstream(t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	orig := uint16(testnet.ReservedPort(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { pm.ListenForIngressEvents(ctx); close(done) }()
+	t.Cleanup(func() { close(ch); <-done })
+	ch <- models.IngressEvent{PID: 4242, Family: 2, OrigAppPort: orig, NewAppPort: portOf(t, app)}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pm.mu.Lock()
+		_, active := pm.active[orig]
+		pm.mu.Unlock()
+		if active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no forwarder for the app's port %d after the peer's bind event; ERRORs: %v",
+				orig, logs.FilterLevelExact(zapcore.ErrorLevel).All())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var c net.Conn
+	var err error
+	for time.Now().Before(deadline) {
+		if c, err = net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(orig))), time.Second); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("the app's advertised port %d takes no call: %v", orig, err)
+	}
+	_ = c.Close()
 }

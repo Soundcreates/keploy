@@ -529,6 +529,14 @@ func (pm *IngressProxyManager) ListenForIngressEvents(ctx context.Context) {
 		_, isAddrAware := pm.ingressHook.(AddrAwareIngressHook)
 		pm.mu.Unlock()
 		if isAddrAware {
+			if e.BindKind == 0 {
+				// Older peers (e.g. enterprise macOS/Windows hooks before bind-address
+				// propagation) send PID/Family/OrigAppPort/NewAppPort with BindKind=0.
+				// Take the pre-PR StartIngressProxy path so cross-repo pin bumps stay
+				// rolling-upgrade safe instead of leaving the moved app port unserved.
+				pm.StartIngressProxy(ctx, e.OrigAppPort, e.NewAppPort)
+				continue
+			}
 			kind, ip, valid := e.BindAddrNetIP()
 			if !valid {
 				pm.logger.Error("Ingress bind event missing valid bind address; refusing to guess wildcard and starting no forwarder",

@@ -890,7 +890,7 @@ func (h *Hooks) ProxyIPv6() string {
 		binary.BigEndian.PutUint32(b[i*4:], h.proxyIP6[i])
 	}
 	ip := net.IP(b[:])
-	if ip.IsUnspecified() || ip.To4() != nil {
+	if ip.IsUnspecified() || ip.To4() != nil || ip.IsLoopback() {
 		return ""
 	}
 	return ip.String()
@@ -1202,7 +1202,11 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 		port = cfg.Port
 	}
 
-	if !opts.IsDocker || opts.HostNetwork {
+	// Use 127.0.0.1 for native mode and hostNetwork sidecars (where every
+	// redirected app shares the agent's network namespace). DaemonSet agents
+	// run hostNetwork: true while intercepted pods live in their own network
+	// namespaces, so DaemonSet mode must keep resolving the node/container IP.
+	if !opts.IsDocker || (opts.HostNetwork && os.Getenv("KEPLOY_DAEMONSET_ENABLED") != "true") {
 		proxyIP, err := IPv4ToUint32("127.0.0.1")
 		if err != nil {
 			return structs.ProxyInfo{}, err

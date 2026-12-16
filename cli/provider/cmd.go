@@ -429,10 +429,6 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		}
 	case "agent":
 		cmd.Flags().Bool("is-docker", c.cfg.Agent.IsDocker, "Flag to check if the application is running in docker")
-		cmd.Flags().Bool("host-network", c.cfg.Agent.HostNetwork, "Agent shares the host network namespace (docker --network host or k8s hostNetwork: true)")
-		if err := cmd.Flags().MarkHidden("host-network"); err != nil {
-			c.logger.Debug("failed to hide the host-network flag", zap.Error(err))
-		}
 		if cmd.Flags().Lookup("debug-file") == nil {
 			cmd.Flags().Bool("debug-file", false, "Write this run's DEBUG log to the file KEPLOY_DEBUG_FILE names (--debug does it too)")
 			if err := cmd.Flags().MarkHidden("debug-file"); err != nil {
@@ -2590,7 +2586,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return nil
 		}
 		c.cfg.Agent.IsDocker = isdocker
-		applyHostNetworkFlags(cmd, c.cfg)
+		applyHostNetworkEnv(c.cfg)
 		if isdocker && provenswitch.On() {
 			// keploy's agent container has no Docker socket: it names
 			// container destinations from the list its keploy CLI pushes
