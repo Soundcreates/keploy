@@ -66,6 +66,15 @@ func TestHooksRedirectTargets(t *testing.T) {
 		if !got.OptionalV6 {
 			t.Fatalf("OptionalV6 = false, want true")
 		}
+		// Even if proxyIP6 explicitly holds ::1, ProxyIPv6 must still treat
+		// loopback as non-native so RedirectTargets does not add a ::1 proxy listener.
+		hLoop := &Hooks{proxyIP4: "127.0.0.1", proxyIP6: [4]uint32{0, 0, 0, 1}}
+		if got := hLoop.ProxyIPv6(); got != "" {
+			t.Fatalf("Hooks{proxyIP6: ::1}.ProxyIPv6() = %q, want empty", got)
+		}
+		if got := hLoop.RedirectTargets(); !reflect.DeepEqual(got.Proxy, wantProxy) {
+			t.Fatalf("Hooks{proxyIP6: ::1}.RedirectTargets().Proxy = %v, want %v", got.Proxy, wantProxy)
+		}
 	})
 
 	t.Run("docker bridge includes loopback and container IPv4", func(t *testing.T) {
@@ -120,9 +129,10 @@ func TestGetProxyInfoHostNetworkAndDaemonSet(t *testing.T) {
 	h := NewHooks(zap.NewNop(), &config.Config{})
 
 	t.Run("docker bridge uses container IP", func(t *testing.T) {
+		t.Setenv("KEPLOY_HOST_NETWORK", "")
 		t.Setenv("KEPLOY_DAEMONSET_ENABLED", "")
 		info, err := h.GetProxyInfo(context.Background(), config.Agent{
-			SetupOptions: models.SetupOptions{IsDocker: true, HostNetwork: false, ProxyPort: 16789},
+			SetupOptions: models.SetupOptions{IsDocker: true, ProxyPort: 16789},
 		}, agent.HookCfg{})
 		if err != nil {
 			t.Fatalf("GetProxyInfo: %v", err)
@@ -133,9 +143,10 @@ func TestGetProxyInfoHostNetworkAndDaemonSet(t *testing.T) {
 	})
 
 	t.Run("hostNetwork sidecar uses loopback 127.0.0.1", func(t *testing.T) {
+		t.Setenv("KEPLOY_HOST_NETWORK", "1")
 		t.Setenv("KEPLOY_DAEMONSET_ENABLED", "")
 		info, err := h.GetProxyInfo(context.Background(), config.Agent{
-			SetupOptions: models.SetupOptions{IsDocker: true, HostNetwork: true, ProxyPort: 16789},
+			SetupOptions: models.SetupOptions{IsDocker: true, ProxyPort: 16789},
 		}, agent.HookCfg{})
 		if err != nil {
 			t.Fatalf("GetProxyInfo: %v", err)
@@ -146,9 +157,10 @@ func TestGetProxyInfoHostNetworkAndDaemonSet(t *testing.T) {
 	})
 
 	t.Run("DaemonSet with hostNetwork keeps node/container IP for cross-netns pods", func(t *testing.T) {
+		t.Setenv("KEPLOY_HOST_NETWORK", "1")
 		t.Setenv("KEPLOY_DAEMONSET_ENABLED", "true")
 		info, err := h.GetProxyInfo(context.Background(), config.Agent{
-			SetupOptions: models.SetupOptions{IsDocker: true, HostNetwork: true, ProxyPort: 16789},
+			SetupOptions: models.SetupOptions{IsDocker: true, ProxyPort: 16789},
 		}, agent.HookCfg{})
 		if err != nil {
 			t.Fatalf("GetProxyInfo: %v", err)

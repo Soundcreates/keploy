@@ -2,9 +2,13 @@ package proxy
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +31,71 @@ func reserveFreePort(t *testing.T, addr bindaddr.SpecificAddr) uint16 {
 	port := uint16(ln.Addr().(*net.TCPAddr).Port)
 	_ = ln.Close()
 	return port
+}
+
+func startOKUpstream(t *testing.T) uint16 {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return uint16(ln.Addr().(*net.TCPAddr).Port)
+}
+
+func httpGetOK(addr string) error {
+	c := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true, Proxy: nil}}
+	resp, err := c.Get("http://" + addr + "/ok")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(b) != "ok" {
+		return fmt.Errorf("status %d body %q", resp.StatusCode, b)
+	}
+	return nil
+}
+
+func eventuallyHTTPGetOK(addr string, d time.Duration) error {
+	deadline := time.Now().Add(d)
+	var err error
+	for time.Now().Before(deadline) {
+		if err = httpGetOK(addr); err == nil {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return err
+}
+
+func findBindableNonLoopbackV4() string {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifc := range ifs {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, _ := ifc.Addrs()
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok || ipn.IP.To4() == nil || ipn.IP.IsLoopback() || ipn.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			ip := ipn.IP.String()
+			if ln, err := net.Listen("tcp4", net.JoinHostPort(ip, "0")); err == nil {
+				_ = ln.Close()
+				return ip
+			}
+		}
+	}
+	return ""
 }
 
 func TestStartIngressOnAddrsBindsExactAddrOnly(t *testing.T) {
@@ -109,12 +178,62 @@ func TestStartIngressOnAddrsBindsExactAddrOnly(t *testing.T) {
 		}
 	})
 
+	t.Run("ListenForIngressEvents forwards APP_BIND_V6_UNKNOWN (BindKind 7) with WARN", func(t *testing.T) {
+		probe6, err := bindaddr.ListenTCP(ctx, bindaddr.Loopback6(), 0)
+		if err != nil {
+			t.Skipf("IPv6 unavailable in test environment: %v", err)
+		}
+		_ = probe6.Close()
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		events := make(chan models.IngressEvent, 1)
+		hooks := holdingHooks{fakePortHolder: &fakePortHolder{}, events: events}
+		pmKind7 := New(zap.New(core), hooks, &config.Config{})
+
+		appPort := startOKUpstream(t)
+		origPort := uint16(testnet.ReservedPort(t))
+		subCtx, subCancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { pmKind7.ListenForIngressEvents(subCtx); close(done) }()
+		t.Cleanup(func() { subCancel(); close(events); <-done })
+
+		events <- models.IngressEvent{PID: 123, Family: 10, OrigAppPort: origPort, NewAppPort: appPort, BindKind: 7}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			pmKind7.mu.Lock()
+			_, active := pmKind7.active[origPort]
+			pmKind7.mu.Unlock()
+			if active {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no forwarder started for BindKind 7 on port %d; logs: %v", origPort, logs.All())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		p := strconv.Itoa(int(origPort))
+		if err := eventuallyHTTPGetOK(net.JoinHostPort("127.0.0.1", p), 5*time.Second); err != nil {
+			t.Fatalf("BindKind 7 IPv4 loopback forward failed: %v", err)
+		}
+		if err := eventuallyHTTPGetOK(net.JoinHostPort("::1", p), 5*time.Second); err != nil {
+			t.Fatalf("BindKind 7 IPv6 loopback forward failed: %v", err)
+		}
+		if logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("indeterminate IPV6_V6ONLY").Len() != 1 {
+			t.Fatalf("expected 1 WARN log for BindKind 7 fallback, got %v", logs.All())
+		}
+		if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
+			t.Fatalf("unexpected ERROR logs for BindKind 7: %v", errs)
+		}
+	})
+
 	t.Run("ListenForIngressEvents fails closed on unknown non-zero bind kind", func(t *testing.T) {
 		core, logs := observer.New(zap.ErrorLevel)
 		events := make(chan models.IngressEvent, 1)
 		hooks := holdingHooks{fakePortHolder: &fakePortHolder{}, events: events}
 		pmErr := New(zap.New(core), hooks, &config.Config{})
-		events <- models.IngressEvent{PID: 123, Family: 10, OrigAppPort: 18080, NewAppPort: 28080, BindKind: 7}
+		events <- models.IngressEvent{PID: 123, Family: 10, OrigAppPort: 18080, NewAppPort: 28080, BindKind: 99}
 		close(events)
 
 		pmErr.ListenForIngressEvents(ctx)
@@ -155,29 +274,25 @@ func (h legacyPeerBindEvents) WatchBindEvents(context.Context) (<-chan models.In
 	return h.ch, nil
 }
 
-// TestRV5670PeerEventWithoutBindKindStartsAForwarder ensures that an older peer
-// sending only PID/Family/OrigAppPort/NewAppPort (BindKind == 0) still starts a
-// working ingress forwarder on the app's advertised port (rolling-upgrade safe).
-func TestRV5670PeerEventWithoutBindKindStartsAForwarder(t *testing.T) {
+// TestLegacyPeerEventWithoutBindKindKeepsPrePRForwarder ensures that an older
+// peer sending only PID/Family/OrigAppPort/NewAppPort (BindKind == 0, as
+// enterprise macOS/Windows hooks emit before bind-address propagation) keeps
+// the exact pre-PR forwarder: IPv4 wildcard (0.0.0.0:P) plus best-effort IPv6
+// ([::]:P), forwarding calls to 127.0.0.1:NewAppPort.
+func TestLegacyPeerEventWithoutBindKindKeepsPrePRForwarder(t *testing.T) {
 	core, logs := observer.New(zapcore.DebugLevel)
 	ch := make(chan models.IngressEvent, 1)
-	pm := &IngressProxyManager{
-		logger:      zap.New(core),
-		active:      make(map[uint16]proxyStop),
-		hooks:       legacyPeerBindEvents{ch: ch},
-		tcChan:      make(chan *models.TestCase, 4),
-		samplingSem: make(chan struct{}, 1),
-	}
-	pm.ingressHook = newGoTCPIngressHook(pm)
+	pm := New(zap.New(core), legacyPeerBindEvents{ch: ch}, &config.Config{})
 
-	app := oneShotUpstream(t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	appPort := startOKUpstream(t)
 	orig := uint16(testnet.ReservedPort(t))
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan struct{})
 	go func() { pm.ListenForIngressEvents(ctx); close(done) }()
-	t.Cleanup(func() { close(ch); <-done })
-	ch <- models.IngressEvent{PID: 4242, Family: 2, OrigAppPort: orig, NewAppPort: portOf(t, app)}
+	t.Cleanup(func() { cancel(); close(ch); <-done })
+
+	// AF_INET, as older peer shims send it: no BindKind, no BindAddr.
+	ch <- models.IngressEvent{PID: 4242, Family: 2, OrigAppPort: orig, NewAppPort: appPort}
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -188,21 +303,40 @@ func TestRV5670PeerEventWithoutBindKindStartsAForwarder(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no forwarder for the app's port %d after the peer's bind event; ERRORs: %v",
+			t.Fatalf("no forwarder for port %d after legacy peer bind event; ERRORs: %v",
 				orig, logs.FilterLevelExact(zapcore.ErrorLevel).All())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	var c net.Conn
-	var err error
-	for time.Now().Before(deadline) {
-		if c, err = net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(orig))), time.Second); err == nil {
-			break
+
+	p := strconv.Itoa(int(orig))
+	if err := eventuallyHTTPGetOK(net.JoinHostPort("127.0.0.1", p), 5*time.Second); err != nil {
+		t.Fatalf("legacy peer IPv4 loopback failed: %v", err)
+	}
+	// IPv4 wildcard: a non-loopback address of this host reaches the app too.
+	if ip := findBindableNonLoopbackV4(); ip != "" {
+		if err := eventuallyHTTPGetOK(net.JoinHostPort(ip, p), 5*time.Second); err != nil {
+			t.Fatalf("legacy peer IPv4 wildcard via %s failed: %v (pre-PR forwarder listened on 0.0.0.0)", ip, err)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if err != nil {
-		t.Fatalf("the app's advertised port %d takes no call: %v", orig, err)
+	// IPv6: the pre-PR forwarder also listened on [::] (v6only) and forwarded to 127.0.0.1.
+	if l6, err := net.Listen("tcp6", "[::1]:0"); err == nil {
+		_ = l6.Close()
+		if err := eventuallyHTTPGetOK(net.JoinHostPort("::1", p), 5*time.Second); err != nil {
+			t.Fatalf("legacy peer IPv6 loopback failed: %v (pre-PR forwarder listened on [::])", err)
+		}
 	}
-	_ = c.Close()
+	// The forwarder holds the IPv4 wildcard itself: nobody else can bind 0.0.0.0:orig.
+	if l, err := net.Listen("tcp4", net.JoinHostPort("0.0.0.0", p)); err == nil {
+		_ = l.Close()
+		t.Fatalf("0.0.0.0:%s was free: legacy forwarder did not hold the IPv4 wildcard", p)
+	}
+	for _, e := range logs.FilterLevelExact(zapcore.ErrorLevel).All() {
+		t.Errorf("unexpected ERROR log: %s %v", e.Message, e.Context)
+	}
+	for _, e := range logs.All() {
+		if strings.Contains(e.Message, "refusing") {
+			t.Errorf("unexpected refusal logged: %s", e.Message)
+		}
+	}
 }

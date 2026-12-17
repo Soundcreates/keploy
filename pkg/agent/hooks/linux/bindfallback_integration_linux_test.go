@@ -8,9 +8,11 @@ package linux
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -18,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -28,13 +31,16 @@ import (
 	"golang.org/x/sys/unix"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
+	incoming "go.keploy.io/server/v3/pkg/agent/proxy/incoming"
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 // bindMoveHelperEnv makes a re-executed test binary an app process
-// (TestMain): with "tcp4:PORT" or "tcp6:PORT" it binds a TCP socket to
-// PORT on 127.0.0.1 or ::1, says "bound N" with the port it got, and lives
-// until its stdin closes.
+// (TestMain): with "tcp4:PORT", "tcp6:PORT", or "tcp6any:PORT" it binds a TCP
+// socket to PORT on 127.0.0.1, ::1, or dual-stack [::] (and listens for
+// tcp6any), says "bound N" with the port it got, and lives until its stdin closes.
 const bindMoveHelperEnv = "KEPLOY_BINDMOVE_TEST_HELPER"
 
 // ownPIDNetNSEnv marks the run inOwnPIDAndNetNamespaces re-executed.
@@ -48,15 +54,30 @@ func runBindMoveHelper(arg string) int {
 		return fail(err)
 	}
 	domain, sa := unix.AF_INET, unix.Sockaddr(&unix.SockaddrInet4{Port: p, Addr: [4]byte{127, 0, 0, 1}})
-	if family == "tcp6" {
+	v6DualWildcard := false
+	switch family {
+	case "tcp6":
 		domain, sa = unix.AF_INET6, &unix.SockaddrInet6{Port: p, Addr: [16]byte{15: 1}}
+	case "tcp6any":
+		domain, sa = unix.AF_INET6, &unix.SockaddrInet6{Port: p}
+		v6DualWildcard = true
 	}
 	fd, err := unix.Socket(domain, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return fail(err)
 	}
+	if v6DualWildcard {
+		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 0); err != nil {
+			return fail(err)
+		}
+	}
 	if err := unix.Bind(fd, sa); err != nil {
 		return fail(err)
+	}
+	if v6DualWildcard {
+		if err := unix.Listen(fd, 64); err != nil {
+			return fail(err)
+		}
 	}
 	got, err := unix.Getsockname(fd)
 	if err != nil {
@@ -292,5 +313,87 @@ func TestTheBindHooksMoveABindWhereTheWarningSays(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type bindEventRelayHooks struct {
+	agent.Hooks
+	ch chan models.IngressEvent
+}
+
+func (h bindEventRelayHooks) WatchBindEvents(context.Context) (<-chan models.IngressEvent, error) {
+	return h.ch, nil
+}
+
+// TestWildcardIPv6BindWithoutPostBindIsForwarded verifies that when cgroup
+// post_bind hooks are refused (kernelPortAlloc=false) and an app binds
+// dual-stack [::]:PORT (the default for Go ":PORT", Java, and Node), the
+// kernel's cgroup/bind6 hook moves the bind and emits APP_BIND_V6_UNKNOWN
+// (BindKind=7), and the ingress forwarder still forwards traffic on the
+// app's advertised port over both IPv4 and IPv6 loopback rather than leaving
+// a dead port.
+func TestWildcardIPv6BindWithoutPostBindIsForwarded(t *testing.T) {
+	if !inOwnPIDAndNetNamespaces(t) {
+		return
+	}
+	core, logs := observer.New(zapcore.DebugLevel)
+	h, cg, flags := bindMoveHooks(t, zap.New(core))
+	t.Logf("flags=%#x kernelPortAlloc=%v", flags, h.kernelPortAlloc)
+	h.BindEvents = h.objects.BindEvents
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events, err := h.WatchBindEvents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const orig = 8080
+	moved := boundInCgroup(t, cg, fmt.Sprintf("tcp6any:%d", orig))
+	t.Logf("app [::]:%d bind moved to %d", orig, moved)
+
+	var e models.IngressEvent
+	select {
+	case e = <-events:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for bind event for [::]:8080")
+	}
+	t.Logf("bind event: %+v", e)
+	if e.BindKind != 7 {
+		t.Fatalf("bind event BindKind = %d, want 7 (APP_BIND_V6_UNKNOWN); event=%+v", e.BindKind, e)
+	}
+
+	ch := make(chan models.IngressEvent, 1)
+	ch <- e
+	pm := incoming.New(zap.New(core), bindEventRelayHooks{ch: ch}, &config.Config{})
+	done := make(chan struct{})
+	go func() { pm.ListenForIngressEvents(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); close(ch); <-done })
+
+	dialEventually := func(network, host string) error {
+		deadline := time.Now().Add(5 * time.Second)
+		var dialErr error
+		for time.Now().Before(deadline) {
+			var c net.Conn
+			if c, dialErr = net.DialTimeout(network, net.JoinHostPort(host, strconv.Itoa(orig)), time.Second); dialErr == nil {
+				_ = c.Close()
+				return nil
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return dialErr
+	}
+
+	if err := dialEventually("tcp4", "127.0.0.1"); err != nil {
+		t.Fatalf("app bound [::]:%d (moved to %d), but 127.0.0.1:%d refused calls: %v (logs: %v)", orig, moved, orig, err, logs.All())
+	}
+	if err := dialEventually("tcp6", "::1"); err != nil {
+		t.Fatalf("app bound [::]:%d (moved to %d), but [::1]:%d refused calls: %v (logs: %v)", orig, moved, orig, err, logs.All())
+	}
+	if logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("indeterminate IPV6_V6ONLY").Len() == 0 {
+		t.Fatalf("expected WARN log for BindKind 7 fallback, got %v", logs.All())
+	}
+	if errs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errs) != 0 {
+		t.Fatalf("unexpected ERROR logs: %v", errs)
 	}
 }

@@ -2586,7 +2586,6 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return nil
 		}
 		c.cfg.Agent.IsDocker = isdocker
-		applyHostNetworkEnv(c.cfg)
 		if isdocker && provenswitch.On() {
 			// keploy's agent container has no Docker socket: it names
 			// container destinations from the list its keploy CLI pushes

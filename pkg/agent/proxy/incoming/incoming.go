@@ -537,6 +537,23 @@ func (pm *IngressProxyManager) ListenForIngressEvents(ctx context.Context) {
 				pm.StartIngressProxy(ctx, e.OrigAppPort, e.NewAppPort)
 				continue
 			}
+			if e.BindKind == 7 {
+				// APP_BIND_V6_UNKNOWN: the app bound IPv6 wildcard [::] (e.g. Go
+				// ":8080", Java, Node), but IPV6_V6ONLY could not be read (such as
+				// when cgroup post_bind hooks were not attached). The app already
+				// bound ::, so starting a dual-stack [::] forwarder widens nothing
+				// and avoids leaving the moved port dead.
+				pm.logger.Warn("Ingress bind event had indeterminate IPV6_V6ONLY on [::]; falling back to dual-stack [::] forwarder",
+					zap.Uint32("pid", e.PID),
+					zap.Uint16("orig_port", e.OrigAppPort),
+					zap.Uint16("new_port", e.NewAppPort),
+					zap.Uint16("bind_kind", e.BindKind))
+				pm.StartIngressProxyOnAddr(ctx, e.OrigAppPort, e.NewAppPort, bindaddr.AppAddr{
+					Kind: bindaddr.AppBindV6Dual,
+					Addr: netip.IPv6Unspecified(),
+				})
+				continue
+			}
 			kind, ip, valid := e.BindAddrNetIP()
 			if !valid {
 				pm.logger.Error("Ingress bind event missing valid bind address; refusing to guess wildcard and starting no forwarder",

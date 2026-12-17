@@ -596,9 +596,7 @@ func serverFrameEnding(ctx context.Context) <-chan struct{} {
 // (see GenerateKeployAgentService, which now publishes only to the host's
 // loopback).
 func StartAgentServer(ctx context.Context, logger *zap.Logger, port int, isDocker bool, router http.Handler) {
-	hostNetwork := envBoolTrue("KEPLOY_HOST_NETWORK")
-	podIP := strings.TrimSpace(os.Getenv("KEPLOY_POD_IP"))
-	addrs := agentBindAddrs(isDocker, hostNetwork, podIP)
+	addrs := agentBindAddrs(isDocker, bindaddr.HostNetworkEnabled(), bindaddr.PodIPFromEnv())
 	addr := formatBindAddrs(addrs, port)
 	logger.Info("Starting Agent's HTTP server", serverStartFields(addr)...)
 
@@ -947,11 +945,6 @@ func newAgentHTTPServer(router http.Handler) *http.Server {
 	}
 }
 
-func envBoolTrue(name string) bool {
-	v := strings.TrimSpace(os.Getenv(name))
-	return v == "1" || strings.EqualFold(v, "true")
-}
-
 // interfaceAddrs enumerates host network interface addresses; tests override it
 // to prove StartAgentServer binds and serves non-loopback container addresses.
 var interfaceAddrs = net.InterfaceAddrs
@@ -1022,7 +1015,7 @@ func formatBindAddrs(addrs []bindaddr.SpecificAddr, port int) string {
 // agentBindAddr returns the primary concrete bind address for port (never a
 // wildcard ":port").
 func agentBindAddr(port int, isDocker bool) string {
-	addrs := agentBindAddrs(isDocker, envBoolTrue("KEPLOY_HOST_NETWORK"), strings.TrimSpace(os.Getenv("KEPLOY_POD_IP")))
+	addrs := agentBindAddrs(isDocker, bindaddr.HostNetworkEnabled(), bindaddr.PodIPFromEnv())
 	return net.JoinHostPort(addrs[0].String(), strconv.Itoa(port))
 }
 

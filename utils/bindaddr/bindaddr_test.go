@@ -249,3 +249,29 @@ func TestMultiListenerUnbufferedDoesNotSpinOnPastDeadline(t *testing.T) {
 		t.Fatalf("workers spun past 1 Accept() call with no caller waiting: l1=%d l2=%d", c1, c2)
 	}
 }
+
+func TestHostNetworkAndPodIPEnvHelpers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		env     string
+		wantSet bool
+	}{
+		{"env_1", "1", true},
+		{"env_true", "true", true},
+		{"env_TRUE", "TRUE", true},
+		{"env_0", "0", false},
+		{"env_false", "false", false},
+		{"env_unset", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KEPLOY_HOST_NETWORK", tc.env)
+			t.Setenv("KEPLOY_POD_IP", " 10.244.2.5 ")
+			if got := HostNetworkEnabled(); got != tc.wantSet {
+				t.Fatalf("HostNetworkEnabled() with %q = %v, want %v", tc.env, got, tc.wantSet)
+			}
+			if got := PodIPFromEnv(); got != "10.244.2.5" {
+				t.Fatalf("PodIPFromEnv() = %q, want 10.244.2.5", got)
+			}
+		})
+	}
+}

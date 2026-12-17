@@ -94,7 +94,9 @@ type HookOptions struct {
 // BindKind values:
 //   - 4  (APP_BIND_V4):         IPv4 address in BindAddr[0:4] (0.0.0.0 = wildcard)
 //   - 6  (APP_BIND_V6):         IPv6-only address in BindAddr[0:16] (:: = v6only wildcard)
-//   - 7  (APP_BIND_V6_UNKNOWN): IPv6 :: whose IPV6_V6ONLY could not be read (rejected fail-closed)
+//   - 7  (APP_BIND_V6_UNKNOWN): IPv6 :: whose IPV6_V6ONLY could not be read
+//     (e.g., cgroup/bind6 without post_bind attached; incoming.go logs WARN
+//     and starts a dual-stack [::] forwarder rather than leaving a dead port)
 //   - 46 (APP_BIND_V6_DUAL):    IPv6 dual-stack wildcard :: (IPV6_V6ONLY=0)
 //   - 0:                        unspecified/missing (BindAddrNetIP returns ok=false;
 //     incoming.go falls back to StartIngressProxy for
@@ -521,18 +523,8 @@ type SetupOptions struct {
 	DockerDelay             uint64
 	Synchronous             bool
 	// Cmd               string
-	AgentURI string
-	IsDocker bool
-	// HostNetwork marks a containerized agent sharing the host network
-	// namespace (docker --network host or k8s hostNetwork: true). When true,
-	// proxy and DNS redirect targets stay loopback (127.0.0.1 / ::1) instead
-	// of binding a host LAN IP, and the control plane binds only 127.0.0.1
-	// (plus PodIP when set via KEPLOY_POD_IP).
-	HostNetwork bool
-	// PodIP is the optional Kubernetes pod IP (from KEPLOY_POD_IP / downward
-	// API status.podIP) bound by the control-plane HTTP server in sidecar
-	// deployments without opening a wildcard 0.0.0.0 listener.
-	PodIP             string
+	AgentURI          string
+	IsDocker          bool
 	CommandType       string
 	EnableTesting     bool
 	ProxyPort         uint32

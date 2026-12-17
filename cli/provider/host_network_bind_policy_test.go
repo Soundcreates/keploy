@@ -9,7 +9,7 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
-func TestValidateFlagsAppliesHostNetworkAndPodIPEnv(t *testing.T) {
+func TestAgentCommandHasNoHostNetworkFlag(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	t.Setenv(provenswitch.Env, "")
 	t.Setenv("KEPLOY_HOST_NETWORK", "1")
@@ -27,39 +27,5 @@ func TestValidateFlagsAppliesHostNetworkAndPodIPEnv(t *testing.T) {
 	}
 	if err := c.ValidateFlags(context.Background(), cmd); err != nil {
 		t.Fatalf("ValidateFlags: %v", err)
-	}
-	if !cfg.Agent.HostNetwork {
-		t.Fatalf("cfg.Agent.HostNetwork = false, want true via ValidateFlags")
-	}
-	if cfg.Agent.PodIP != "10.244.1.9" {
-		t.Fatalf("cfg.Agent.PodIP = %q, want 10.244.1.9 via ValidateFlags", cfg.Agent.PodIP)
-	}
-}
-
-func TestApplyHostNetworkEnv(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		env     string
-		wantSet bool
-	}{
-		{"env_1", "1", true},
-		{"env_true", "true", true},
-		{"env_TRUE", "TRUE", true},
-		{"env_0", "0", false},
-		{"env_false", "false", false},
-		{"env_unset", "", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("KEPLOY_HOST_NETWORK", tc.env)
-			t.Setenv("KEPLOY_POD_IP", "10.244.2.5")
-			cfg := &config.Config{}
-			applyHostNetworkEnv(cfg)
-			if cfg.Agent.HostNetwork != tc.wantSet {
-				t.Fatalf("KEPLOY_HOST_NETWORK=%q: HostNetwork = %v, want %v", tc.env, cfg.Agent.HostNetwork, tc.wantSet)
-			}
-			if cfg.Agent.PodIP != "10.244.2.5" {
-				t.Fatalf("PodIP = %q, want 10.244.2.5", cfg.Agent.PodIP)
-			}
-		})
 	}
 }

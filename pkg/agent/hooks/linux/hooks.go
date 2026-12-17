@@ -38,7 +38,6 @@ func NewHooks(logger *zap.Logger, cfg *config.Config) *Hooks {
 		sess:         agent.NewSessions(),
 		m:            sync.Mutex{},
 		proxyIP4:     "127.0.0.1",
-		proxyIP6:     [4]uint32{0000, 0000, 0000, 0001},
 		proxyPort:    cfg.ProxyPort,
 		dnsPort:      cfg.DNSPort,
 		conf:         cfg,
@@ -882,8 +881,8 @@ func (h *Hooks) ProxyIPv4() string {
 }
 
 // ProxyIPv6 is the native IPv6 address the application reaches the proxy at,
-// once Load has returned, or "" when the proxy uses an IPv4-mapped or unset
-// IPv6 address (in which case IPv6 DNS slots fall back to ::1).
+// once Load has returned, or "" when the proxy uses an IPv4-mapped, loopback
+// (::1), or unset IPv6 address (in which case IPv6 DNS slots fall back to ::1).
 func (h *Hooks) ProxyIPv6() string {
 	var b [16]byte
 	for i := 0; i < 4; i++ {
@@ -1206,7 +1205,7 @@ func (h *Hooks) GetProxyInfo(ctx context.Context, opts config.Agent, cfg agent.H
 	// redirected app shares the agent's network namespace). DaemonSet agents
 	// run hostNetwork: true while intercepted pods live in their own network
 	// namespaces, so DaemonSet mode must keep resolving the node/container IP.
-	if !opts.IsDocker || (opts.HostNetwork && os.Getenv("KEPLOY_DAEMONSET_ENABLED") != "true") {
+	if !opts.IsDocker || (bindaddr.HostNetworkEnabled() && os.Getenv("KEPLOY_DAEMONSET_ENABLED") != "true") {
 		proxyIP, err := IPv4ToUint32("127.0.0.1")
 		if err != nil {
 			return structs.ProxyInfo{}, err

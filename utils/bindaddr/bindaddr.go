@@ -14,6 +14,7 @@ package bindaddr
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/netip"
@@ -22,7 +23,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/utils/plaintcp"
@@ -121,12 +121,27 @@ func (a SpecificAddr) String() string {
 	return a.addr.String()
 }
 
+// HostNetworkEnabled reports whether KEPLOY_HOST_NETWORK is enabled ("1" or
+// "true", case-insensitive), indicating a containerized agent sharing the host
+// network namespace (for example docker --network host or a Kubernetes
+// hostNetwork: true sidecar).
+func HostNetworkEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("KEPLOY_HOST_NETWORK"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// PodIPFromEnv returns the trimmed KEPLOY_POD_IP environment variable (from
+// Kubernetes downward API status.podIP), or "" when unset.
+func PodIPFromEnv() string {
+	return strings.TrimSpace(os.Getenv("KEPLOY_POD_IP"))
+}
+
 func (a SpecificAddr) check() error {
 	if a.IsValid() {
 		return nil
 	}
 	err := fmt.Errorf("%w: %q", ErrUnspecifiedAddr, a.addr)
-	if testing.Testing() {
+	if flag.Lookup("test.v") != nil {
 		panic(err.Error())
 	}
 	return err
